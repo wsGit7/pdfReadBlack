@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>PDF Page Reader — Dark Grey + Selectable Highlight (no selection color)</title>
+  <style>
+    :root{
+      --bg:#2f2f2f;        /* overall background (dark grey) */
+      --panel:#383838;
+      --muted:#d0d6db;
+      --accent:#4ea8ff;
+      --btn-bg:#3b3b3b;
+      --btn-border:rgba(255,255,255,0.06);
+      --canvas-wrap:#2f2f2f;
+      --highlight:#fff176; /* light yellow */
+    }
+
+    html,body{height:100%;margin:0;font-family:Inter, system-ui, -apple-system, "Segoe UI", Roboto, Arial;}
+    body{
+      background:var(--bg);
+      color:var(--muted);
+      display:flex;
+      flex-direction:column;
+      align-items:center;
+      padding:18px;
+      box-sizing:border-box;
+    }
+
+    .ui { width:100%; max-width:1100px; display:flex; gap:10px; align-items:center; margin-bottom:12px; }
+    .left-controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap;}
+    .right-controls{margin-left:auto;display:flex;gap:8px;align-items:center;}
+    button, input[type="file"], input[type="number"], select {
+      background:var(--btn-bg);
+      color:#fff;
+      border:1px solid var(--btn-border);
+      padding:8px 10px;
+      border-radius:8px;
+      cursor:pointer;
+      font-size:14px;
+    }
+    button:disabled{opacity:0.45;cursor:default}
+    label{font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px}
+
+    .viewer {
+      width:100%;
+      max-width:1100px;
+      background:var(--panel);
+      border-radius:10px;
+      padding:14px;
+      box-sizing:border-box;
+      display:flex;
+      flex-direction:column;
+      align-items:center;
+      gap:12px;
+      box-shadow:0 8px 30px rgba(0,0,0,0.35);
+    }
+
+    /* canvas container keeps dark grey background and centers canvas */
+    .canvas-wrap{
+      width:100%;
+      display:flex;
+      justify-content:center;
+      align-items:center;
+      background:var(--canvas-wrap);
+      padding:16px;
+      border-radius:8px;
+      min-height:320px;
+      position:relative;
+      overflow:auto;
+    }
+
+    /* canvas displays rendered page; we use a moderate invert+brightness/contrast so result looks white-on-grey */
+    canvas{
+      display:block;
+      border-radius:4px;
+      box-shadow:0 8px 30px rgba(0,0,0,0.6);
+      /* tuned filter: invert -> turn black-on-white into light-on-dark; brightness/contrast adjusted to avoid pure black */
+      filter: invert(1) contrast(0.95) brightness(0.75);
+      transform-origin: 0 0;
+      background:transparent;
+    }
+
+    /* textLayer sits absolutely over the canvas and mirrors page viewport transform */
+    .textLayer {
+      position:absolute;
+      left:0;
+      top:0;
+      pointer-events:auto;
+      user-select:text;
+      -webkit-user-select:text;
+      white-space:pre-wrap;
+      /* disable default selection highlight inside textLayer */
+      -webkit-user-modify: read-write;
+    }
+
+    /* invisible but selectable spans */
+    .textLayer span {
+      position:absolute;
+      transform-origin: 0 0;
+      white-space:pre;
+      cursor:text;
+      color: transparent;
+      -webkit-text-fill-color: transparent;
+      user-select:text;
+      -webkit-user-select:text;
+    }
+
+    /* Remove browser selection highlight globally (for our document) */
+    ::selection { background: transparent; color: inherit; }
+    ::-moz-selection { background: transparent; color: inherit; }
+
+    /* highlighted fragments: yellow background and visible text color (black) */
+    .textLayer mark {
+      background:var(--highlight);
+      color:#000 !important;
+      padding:0 2px;
+      border-radius:2px;
+      box-decoration-break: clone;
+    }
+
+    .status {
+      width:100%;
+      display:flex;
+      gap:10px;
+      align-items:center;
+      justify-content:center;
+      color:var(--muted);
+      font-size:14px;
+    }
+
+    .gauge {
+      display:flex;
+      gap:8px;
+      align-items:center;
+      color:#fff;
+      background:rgba(255,255,255,0.04);
+      padding:6px 10px;
+      border-radius:8px;
+      font-weight:600;
+    }
+
+    .small{font-size:13px;color:var(--muted)}
+
+    @media (max-width:720px){
+      .ui{flex-direction:column;align-items:stretch}
+      .right-controls{margin-left:0}
+    }
+  </style>
+</head>
+<body>
+  <div class="ui" role="region" aria-label="controls">
+    <div class="left-controls">
+      <input id="fileInput" type="file" accept="application/pdf" aria-label="Upload PDF file">
+      <button id="prevBtn" disabled aria-label="Previous page">◀ Prev</button>
+      <button id="nextBtn" disabled aria-label="Next page">Next ▶</button>
+      <label class="small">Scale
+        <select id="scaleSelect" aria-label="Scale">
+          <option value="0.6">60%</option>
+          <option value="0.8">80%</option>
+          <option value="1.0" selected>100%</option>
+          <option value="1.25">125%</option>
+          <option value="1.5">150%</option>
+        </select>
+      </label>
+      <button id="highlightBtn" disabled>Highlight selection</button>
+    </div>
+
+    <div class="right-controls">
+      <div class="gauge" id="gauge" aria-live="polite">Page 0 / 0</div>
+      <label class="small">Go to
+        <input id="gotoInput" type="number" min="1" value="1" style="width:64px" aria-label="Go to page number">
+      </label>
+      <button id="gotoBtn" disabled>Go</button>
+      <button id="invertToggle" title="Toggle invert filter (try if images look odd)">Toggle Invert</button>
+    </div>
+  </div>
+
+  <div class="viewer" role="main" aria-live="polite">
+    <div class="canvas-wrap" id="canvasWrap">
+      <canvas id="pdfCanvas" role="img" aria-label="PDF page view"></canvas>
+      <div id="textLayer" class="textLayer" aria-hidden="false"></div>
+    </div>
+
+    <div class="status">
+      <div id="fileName" class="small">No file loaded</div>
+      <div style="flex:1"></div>
+      <div id="pageInfo" class="small">—</div>
+    </div>
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.14.305/pdf.min.js"></script>
+  <script>
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.14.305/pdf.worker.min.js';
+
+    const fileInput = document.getElementById('fileInput');
+    const prevBtn = document.getElementById('prevBtn');
+    const nextBtn = document.getElementById('nextBtn');
+    const gotoBtn = document.getElementById('gotoBtn');
+    const gotoInput = document.getElementById('gotoInput');
+    const scaleSelect = document.getElementById('scaleSelect');
+    const pdfCanvas = document.getElementById('pdfCanvas');
+    const ctx = pdfCanvas.getContext('2d');
+    const gauge = document.getElementById('gauge');
+    const fileNameEl = document.getElementById('fileName');
+    const pageInfo = document.getElementById('pageInfo');
+    const invertToggle = document.getElementById('invertToggle');
+    const canvasWrap = document.getElementById('canvasWrap');
+    const textLayerDiv = document.getElementById('textLayer');
+    const highlightBtn = document.getElementById('highlightBtn');
+
+    let pdfDoc = null;
+    let currentPage = 1;
+    let pageCount = 0;
+    let scale = parseFloat(scaleSelect.value) || 1.0;
+    let invertEnabled = true;
+
+    function applyInvert() {
+      // tuned filter to avoid absolute black background; brightness lowered to keep page dark-grey
+      pdfCanvas.style.filter = invertEnabled ? 'invert(1) contrast(0.95) brightness(0.75)' : 'none';
+    }
+    applyInvert();
+
+    invertToggle.addEventListener('click', () => { invertEnabled = !invertEnabled; applyInvert(); });
+
+    fileInput.addEventListener('change', async (e) => {
+      const f = e.target.files && e.target.files[0];
+      if (!f) return;
+      fileNameEl.textContent = f.name;
+      try {
+        const arrayBuffer = await f.arrayBuffer();
+        const loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
+        pdfDoc = await loadingTask.promise;
+        pageCount = pdfDoc.numPages;
+        currentPage = 1;
+        gotoInput.max = pageCount;
+        gotoInput.value = 1;
+        updateButtons();
+        await renderPage(currentPage);
+      } catch (err) {
+        console.error(err);
+        alert('Error loading PDF (see console).');
+      }
+    });
+
+    prevBtn.addEventListener('click', () => { if (!pdfDoc || currentPage <= 1) return; currentPage--; gotoInput.value = currentPage; renderPage(currentPage); });
+    nextBtn.addEventListener('click', () => { if (!pdfDoc || currentPage >= pageCount) return; currentPage++; gotoInput.value = currentPage; renderPage(currentPage); });
+    gotoBtn.addEventListener('click', () => { const v = parseInt(gotoInput.value, 10); if (!pdfDoc || isNaN(v) || v < 1 || v > pageCount) return; currentPage = v; renderPage(currentPage); });
+
+    scaleSelect.addEventListener('change', () => { scale = parseFloat(scaleSelect.value) || 1; if (pdfDoc) renderPage(currentPage); });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.code === 'ArrowLeft' || e.code === 'PageUp') prevBtn.click();
+      if (e.code === 'ArrowRight' || e.code === 'PageDown') nextBtn.click();
+    });
+
+    function updateButtons() {
+      const hasPdf = !!pdfDoc;
+      prevBtn.disabled = !hasPdf || currentPage <= 1;
+      nextBtn.disabled = !hasPdf || currentPage >= pageCount;
+      gotoBtn.disabled = !hasPdf;
+      gotoInput.disabled = !hasPdf;
+      highlightBtn.disabled = !hasPdf;
+      gauge.textContent = `Page ${hasPdf ? currentPage : 0} / ${hasPdf ? pageCount : 0}`;
+      pageInfo.textContent = hasPdf ? `Viewing page ${currentPage} of ${pageCount}` : '—';
+    }
+
+    async function renderPage(pageNum) {
+      pageInfo.textContent = `Rendering page ${pageNum}…`;
+      const page = await pdfDoc.getPage(pageNum);
+
+      // viewport and device pixel ratio handling
+      const viewport = page.getViewport({ scale: scale });
+      const dpr = Math.max(1, window.devicePixelRatio || 1);
+      pdfCanvas.width = Math.floor(viewport.width * dpr);
+      pdfCanvas.height = Math.floor(viewport.height * dpr);
+      pdfCanvas.style.width = Math.floor(viewport.width) + 'px';
+      pdfCanvas.style.height = Math.floor(viewport.height) + 'px';
+
+      const renderContext = { canvasContext: ctx, viewport: page.getViewport({ scale: scale * dpr }) };
+
+      // clear canvas
+      ctx.save();
+      ctx.setTransform(1,0,0,1,0,0);
+      ctx.clearRect(0,0,pdfCanvas.width,pdfCanvas.height);
+      ctx.restore();
+
+      await page.render(renderContext).promise;
+
+      // after rendering, build text layer
+      await renderTextLayer(page, viewport, dpr);
+
+      applyInvert();
+      updateButtons();
+      pageInfo.textContent = `Page ${pageNum} / ${pageCount}`;
+    }
+
+    async function renderTextLayer(page, viewport, dpr) {
+      textLayerDiv.innerHTML = '';
+      textLayerDiv.style.width = pdfCanvas.style.width;
+      textLayerDiv.style.height = pdfCanvas.style.height;
+
+      const textContent = await page.getTextContent();
+
+      const frag = document.createDocumentFragment();
+      textContent.items.forEach(function(item, i) {
+        const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
+        const x = tx[4];
+        const y = tx[5];
+        const fontHeight = Math.hypot(tx[2], tx[3]);
+        const span = document.createElement('span');
+        span.textContent = item.str;
+        // Positioning: tx[4], tx[5] mapped to CSS px; adjust top by fontHeight
+        span.style.left = (x) + 'px';
+        span.style.top = (y - fontHeight) + 'px';
+        span.style.fontSize = (fontHeight) + 'px';
+        const sx = tx[0] / dpr;
+        const sy = tx[3] / dpr;
+        span.style.transform = `scale(${sx}, ${sy})`;
+        span.style.transformOrigin = '0 0';
+        // Invisible but selectable
+        span.style.color = 'transparent';
+        span.style.webkitTextFillColor = 'transparent';
+        span.style.userSelect = 'text';
+        span.style.webkitUserSelect = 'text';
+        span.setAttribute('data-index', i);
+        frag.appendChild(span);
+      });
+
+      textLayerDiv.appendChild(frag);
+
+      // position overlay to match canvas coordinates inside wrapper
+      textLayerDiv.style.left = pdfCanvas.offsetLeft + 'px';
+      textLayerDiv.style.top = pdfCanvas.offsetTop + 'px';
+      textLayerDiv.style.pointerEvents = 'auto';
+    }
+
+    // Highlight selection by wrapping in <mark>
+    highlightBtn.addEventListener('click', () => {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed) { alert('No text selected to highlight.'); return; }
+      const container = textLayerDiv;
+      if (!container.contains(sel.anchorNode) || !container.contains(sel.focusNode)) {
+        alert('Select text within the page text overlay.');
+        return;
+      }
+      try {
+        const range = sel.getRangeAt(0).cloneRange();
+        const contents = range.extractContents();
+        const mark = document.createElement('mark');
+        mark.appendChild(contents);
+        range.insertNode(mark);
+        sel.removeAllRanges();
+      } catch (e) {
+        console.error(e);
+        alert('Unable to highlight selection.');
+      }
+    });
+
+    function setStatus(txt) {
+      gauge.textContent = pdfDoc ? `Page ${currentPage} / ${pageCount}` : 'Page 0 / 0';
+      pageInfo.textContent = txt;
+      gotoInput.value = currentPage;
+    }
+
+    let resizeTimer;
+    window.addEventListener('resize', () => {
+      if (!pdfDoc) return;
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => renderPage(currentPage), 250);
+    });
+
+    // init UI state
+    updateButtons();
+    applyInvert();
+  </script>
+</body>
+</html>
